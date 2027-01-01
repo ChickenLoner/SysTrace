@@ -95,6 +95,8 @@ pub struct AppState {
     /// 0.0..=1.0 during loading; None when idle.
     pub loading_progress: Option<f32>,
     pub parse_error_count: usize,
+    /// A fatal load failure, even if some events were received before it.
+    pub load_error: Option<String>,
     pub file_metadata: Option<FileMetadata>,
     /// File size in bytes (for progress computation).
     pub file_size: u64,
@@ -191,6 +193,7 @@ impl Default for AppState {
             search_filter: String::new(),
             loading_progress: None,
             parse_error_count: 0,
+            load_error: None,
             file_metadata: None,
             file_size: 0,
             tab_network: TabState::default(),
