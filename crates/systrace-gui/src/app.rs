@@ -19,7 +19,35 @@ const MAX_BATCHES_PER_FRAME: usize = 20;
 
 enum LoadMsg {
     Batch(Vec<SysmonEvent>),
-    Done { error_count: usize },
+    Done { error_count: usize, fatal_error: Option<String> },
+}
+
+/// Forward all emitted batches before reporting the parser's actual outcome.
+fn load_file_batches(
+    path: PathBuf,
+    bytes_read: Arc<AtomicU64>,
+    rodeo: systrace_core::SharedRodeo,
+    tx: crossbeam_channel::Sender<LoadMsg>,
+) {
+    let (event_tx, event_rx) = crossbeam_channel::bounded::<Vec<SysmonEvent>>(64);
+    let parser = std::thread::spawn(move || {
+        let mut errors = Vec::new();
+        let result = systrace_core::parse_file_auto(&path, &event_tx, &bytes_read, &mut errors, &rodeo);
+        (errors.len(), result.err().map(|error| format!("{error:#}")))
+    });
+
+    for batch in event_rx {
+        if tx.send(LoadMsg::Batch(batch)).is_err() {
+            // The tab was closed; dropping the receiver also stops the parser.
+            return;
+        }
+    }
+
+    let (error_count, fatal_error) = match parser.join() {
+        Ok(result) => result,
+        Err(_) => (0, Some("Parser thread terminated unexpectedly.".to_owned())),
+    };
+    let _ = tx.send(LoadMsg::Done { error_count, fatal_error });
 }
 
 // ---------------------------------------------------------------------------
@@ -264,28 +292,7 @@ impl SysTraceApp {
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
 
-        std::thread::spawn(move || {
-            let (event_tx, event_rx) = crossbeam_channel::bounded::<Vec<SysmonEvent>>(64);
-            let error_count = 0usize;
-            {
-                let path2 = path.clone();
-                let br = bytes_read.clone();
-                let etx = event_tx.clone();
-                let r = rodeo.clone();
-                std::thread::spawn(move || {
-                    let mut errors = Vec::new();
-                    let _ = systrace_core::parse_file_auto(&path2, &etx, &br, &mut errors, &r);
-                    let _ = errors.len();
-                });
-            }
-            drop(event_tx);
-            for batch in event_rx {
-                if tx.send(LoadMsg::Batch(batch)).is_err() {
-                    return;
-                }
-            }
-            let _ = tx.send(LoadMsg::Done { error_count });
-        });
+        std::thread::spawn(move || load_file_batches(path, bytes_read, rodeo, tx));
     }
 
     /// Poll the loading channel for every tab — called once per frame.
@@ -326,8 +333,9 @@ impl SysTraceApp {
                     self.tabs[i].state.loading_progress =
                         Some((read as f32 / file_size as f32).min(0.99));
                 }
-                Ok(LoadMsg::Done { error_count }) => {
+                Ok(LoadMsg::Done { error_count, fatal_error }) => {
                     self.tabs[i].state.parse_error_count = error_count;
+                    self.tabs[i].state.load_error = fatal_error;
                     break;
                 }
                 Err(TryRecvError::Empty) => {
@@ -337,7 +345,10 @@ impl SysTraceApp {
                         Some((read as f32 / file_size as f32).min(0.99));
                     return;
                 }
-                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.tabs[i].state.load_error = Some("Loader disconnected before reporting completion.".to_owned());
+                    break;
+                }
             }
         }
         self.tabs[i].state.process_tree.finalise();
@@ -929,6 +940,11 @@ impl SysTraceApp {
                         fname, meta.total_records, meta.unique_processes,
                     ));
                     if let Some(t) = tab {
+                        if let Some(error) = &t.state.load_error {
+                            ui.separator();
+                            ui.colored_label(egui::Color32::RED, "Load incomplete")
+                                .on_hover_text(error.as_str());
+                        }
                         if t.state.parse_error_count > 0 {
                             ui.separator();
                             ui.colored_label(
@@ -2540,5 +2556,56 @@ impl eframe::App for SysTraceApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             self.render_telemetry_panel(ui);
         });
+    }
+}
+
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    fn test_path() -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("systrace-{}-{now}.ndjson", std::process::id()))
+    }
+
+    #[test]
+    fn loader_reports_parse_errors_after_valid_events() {
+        use std::io::Write;
+        let path = test_path();
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        writeln!(file, "{}", r#"{"EventId":22,"TimeCreated":"2026-01-01T00:00:00Z","RecordNumber":1,"Payload":"{\"EventData\":{\"Data\":[]}}","Computer":"LAB-01"}"#).unwrap();
+        writeln!(file, "{{malformed").unwrap();
+        drop(file);
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        load_file_batches(path.clone(), Arc::new(AtomicU64::new(0)), systrace_core::new_rodeo(), tx);
+        std::fs::remove_file(path).unwrap();
+
+        match rx.recv().unwrap() {
+            LoadMsg::Batch(events) => assert_eq!(events.len(), 1),
+            LoadMsg::Done { .. } => panic!("Expected valid events before completion"),
+        }
+        match rx.recv().unwrap() {
+            LoadMsg::Done { error_count, fatal_error } => {
+                assert_eq!(error_count, 1);
+                assert!(fatal_error.is_none());
+            }
+            LoadMsg::Batch(_) => panic!("Expected load completion"),
+        }
+    }
+
+    #[test]
+    fn loader_reports_fatal_file_error() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        load_file_batches(test_path(), Arc::new(AtomicU64::new(0)), systrace_core::new_rodeo(), tx);
+        match rx.recv().unwrap() {
+            LoadMsg::Done { error_count, fatal_error } => {
+                assert_eq!(error_count, 0);
+                assert!(fatal_error.is_some());
+            }
+            LoadMsg::Batch(_) => panic!("Missing file must not produce events"),
+        }
     }
 }
