@@ -5,6 +5,7 @@ pub mod parser;
 pub mod process_tree;
 pub mod sigma;
 pub mod types;
+pub mod windows_event;
 
 // Convenience re-exports
 pub use event::{EventDetail, SysmonEvent, SysmonEventType};
